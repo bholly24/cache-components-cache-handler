@@ -219,25 +219,28 @@ export function createRedisDataCacheHandler(
         }
 
         // Check tag expiration
-        let revalidate = entry.revalidate;
+        const revalidate = entry.revalidate;
         for (const tag of entry.tags) {
           const tagData = await redis.hGetAll(getTagKey(tag));
 
-          if (tagData.expired) {
-            const expired = Number.parseInt(tagData.expired, 10);
-            if (expired > entry.timestamp) {
-              log?.("get", cacheKey, "had expired tag", tag);
-              await redis.del(key);
-              return undefined;
-            }
-          }
+          // Determine the revalidation timestamp.
+          // revalidateTag('tag', 'max') sets both stale=now and expired=now+huge
+          // revalidateTag('tag') sets only expired=now
+          // Use stale when present (it's always the actual revalidation time when using 'max').
+          // Fall back to expired only when stale is absent (immediate expiration).
+          const revalidatedAt = tagData.stale
+            ? Number.parseInt(tagData.stale, 10)
+            : tagData.expired
+              ? Number.parseInt(tagData.expired, 10)
+              : 0;
 
-          if (tagData.stale) {
-            const stale = Number.parseInt(tagData.stale, 10);
-            if (stale > entry.timestamp) {
-              log?.("get", cacheKey, "had stale tag", tag);
-              revalidate = -1;
-            }
+          if (revalidatedAt && revalidatedAt > entry.timestamp) {
+            log?.("get", cacheKey, "tag revalidated after entry was cached", tag, {
+              revalidatedAt,
+              entryTimestamp: entry.timestamp,
+            });
+            await redis.del(key);
+            return undefined;
           }
         }
 

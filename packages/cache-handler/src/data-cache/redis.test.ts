@@ -130,14 +130,16 @@ async function readStream(stream: ReadableStream<Uint8Array>): Promise<string> {
 const BASE_TIME = new Date("2024-02-02T10:00:00.000Z");
 
 describe("RedisDataCacheHandler", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(BASE_TIME);
+  });
+
   afterEach(() => {
     vi.useRealTimers();
   });
 
   test("stores and retrieves entries with serialized buffers", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(BASE_TIME);
-
     const redis = new FakeRedis();
     const handler = createRedisDataCacheHandler({ redis, defaultTTL: 600 });
 
@@ -160,9 +162,6 @@ describe("RedisDataCacheHandler", () => {
   });
 
   test("returns undefined and deletes entries that exceed revalidate window", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(BASE_TIME);
-
     const redis = new FakeRedis();
     const handler = createRedisDataCacheHandler({ redis, defaultTTL: 600 });
 
@@ -181,9 +180,6 @@ describe("RedisDataCacheHandler", () => {
   });
 
   test("marks entries as stale when tags update without expiration", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(BASE_TIME);
-
     const redis = new FakeRedis();
     const handler = createRedisDataCacheHandler({ redis });
 
@@ -209,9 +205,6 @@ describe("RedisDataCacheHandler", () => {
   });
 
   test("invalidates entries immediately when tag is revalidated without durations", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(BASE_TIME);
-
     const redis = new FakeRedis();
     const handler = createRedisDataCacheHandler({ redis });
 
@@ -232,9 +225,6 @@ describe("RedisDataCacheHandler", () => {
   });
 
   test("sets TTL correctly with ioredis style args (fixes #16)", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(BASE_TIME);
-
     const redis = new FakeRedis();
     const handler = createRedisDataCacheHandler({ redis, defaultTTL: 300 });
 
@@ -249,9 +239,6 @@ describe("RedisDataCacheHandler", () => {
   });
 
   test("TTL causes entry to expire after specified time", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(BASE_TIME);
-
     const redis = new FakeRedis();
     const handler = createRedisDataCacheHandler({ redis });
 
@@ -274,10 +261,49 @@ describe("RedisDataCacheHandler", () => {
     expect(resultAfter).toBeUndefined();
   });
 
-  test("uses defaultTTL when entry expire is MAX_SAFE_INTEGER", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(BASE_TIME);
+  test("re-caches correctly after revalidateTag with durations and multiple tags (fixes #32)", async () => {
+    const redis = new FakeRedis();
+    const handler = createRedisDataCacheHandler({ redis });
 
+    // Entry has multiple tags, mirroring: cacheTag("branches", "data", "all")
+    const original = createEntry("original", {
+      tags: ["branches", "data", "all"],
+      timestamp: BASE_TIME.getTime(),
+      expire: 3600,
+      revalidate: 1800,
+    });
+    await handler.set("branches-key", Promise.resolve(original));
+
+    // revalidateTag("branches", "max") — only one of the three tags is invalidated
+    vi.setSystemTime(new Date(BASE_TIME.getTime() + 5_000));
+    await handler.updateTags(["branches"], { expire: 31_536_000 }); // 1 year
+
+    // First get: old entry predates the revalidation → cache miss
+    const miss = await handler.get("branches-key", []);
+    expect(miss).toBeUndefined();
+
+    // Next.js re-renders and writes a fresh entry after the revalidation
+    vi.setSystemTime(new Date(BASE_TIME.getTime() + 6_000));
+    const fresh = createEntry("fresh", {
+      tags: ["branches", "data", "all"],
+      timestamp: BASE_TIME.getTime() + 6_000,
+      expire: 3600,
+      revalidate: 1800,
+    });
+    await handler.set("branches-key", Promise.resolve(fresh));
+
+    // Second call: fresh entry was cached after revalidation → must be a hit
+    const hit1 = await handler.get("branches-key", []);
+    expect(hit1).toBeDefined();
+    expect(await readStream(hit1!.value)).toBe("fresh");
+
+    // Third call: cache must continue to hit, not regress to a miss
+    const hit2 = await handler.get("branches-key", []);
+    expect(hit2).toBeDefined();
+    expect(await readStream(hit2!.value)).toBe("fresh");
+  });
+
+  test("uses defaultTTL when entry expire is MAX_SAFE_INTEGER", async () => {
     const redis = new FakeRedis();
     const handler = createRedisDataCacheHandler({ redis, defaultTTL: 3600 });
 
